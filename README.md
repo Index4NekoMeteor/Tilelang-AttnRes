@@ -10,14 +10,10 @@ This repository implements the **Attention Residual** architecture from **Kimi K
 Tilelang-AttnRes/
 ├── assets/                      # Images / resources
 ├── benchmark/                   # Benchmark scripts
-│   ├── benchmark_autograd_wrapper_bwd.py
-│   ├── benchmark_autograd_wrapper_fwd.py
 |   ├── benchmark_bwd.py
 |   ├── benchmark_fwd.py
 |   └── utils.py
 ├── testing/                     # Benchmark scripts
-│   ├── test_autograd_wrapper_bwd.py
-│   ├── test_autograd_wrapper_fwd.py
 |   ├── test_bwd_correctness.py
 |   ├── test_fwd_correctness.py
 |   └── utils.py
