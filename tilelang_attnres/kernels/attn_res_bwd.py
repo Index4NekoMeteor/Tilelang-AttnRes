@@ -36,6 +36,7 @@ from tilelang import language as T
     pass_configs={
         tilelang.PassConfigKey.TL_DISABLE_TMA_LOWER: True,
         tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True,
+        tilelang.PassConfigKey.TL_PTXAS_REGISTER_USAGE_LEVEL: 10
     },
 )
 def block_residual_bwd_kernel(
@@ -58,13 +59,10 @@ def block_residual_bwd_kernel(
         grad: T.Tensor((num_token, hidden_size), dtype),
         prefix_sum: T.Tensor((num_token, hidden_size), dtype),
         block_residual: T.Tensor((num_token, num_blocks, hidden_size), dtype),
-        norm_weight: T.Tensor((hidden_size,), weight_dtype),
         proj_weight: T.Tensor((hidden_size,), weight_dtype),
+        norm_weight: T.Tensor((hidden_size,), weight_dtype),
         # fwd cache values
         rsqrt_output: T.Tensor((num_token, total_block), accum_dtype),
-        max_output: T.Tensor((num_token, 1), T.int32),
-        exp_output: T.Tensor((num_token, total_block), accum_dtype),
-        div_output: T.Tensor((num_token, 1), accum_dtype),
         softmax_output: T.Tensor((num_token, total_block), accum_dtype),
         # output value
         doutput: T.Tensor((num_token, total_block, hidden_size), dtype),
@@ -79,43 +77,30 @@ def block_residual_bwd_kernel(
             T.assume(total_block > 0)
             T.assume(hidden_size > 0)
 
-            T.pdl_sync()
-            # ======= stage 1 =======
-            idx_local = T.alloc_fragment((1), T.int32)
-            divisor_local = T.alloc_fragment((1), accum_dtype)
+            inv = T.float32(1.0) / hidden_size  # type: ignore
             grad_share_ptx = T.alloc_shared((block_size), dtype)
-            norm_share_ptx = T.alloc_shared((block_size), accum_dtype)
-            proj_share_ptx = T.alloc_shared((block_size), accum_dtype)
+            norm_share_ptx = T.alloc_shared((block_size), weight_dtype)
+            proj_share_ptx = T.alloc_shared((block_size), weight_dtype)
             hidden_share_ptx = T.alloc_shared((total_block, block_size), dtype)
-
-            weight_local_ptx = T.alloc_fragment((block_size), accum_dtype)
-            exp_output_local_ptx = T.alloc_fragment((total_block), accum_dtype)
             rsqrt_output_local_ptx = T.alloc_fragment((total_block), accum_dtype)
             softmax_output_local_ptx = T.alloc_fragment((total_block), accum_dtype)
-            add_workspace_local_ptx = T.alloc_fragment((total_block), accum_dtype)
 
-            div_3 = T.alloc_fragment((total_block), accum_dtype)
-            mul_12 = T.alloc_fragment((total_block), accum_dtype)
+            sum_4 = T.alloc_fragment((total_block), accum_dtype)
             bmm_2 = T.alloc_fragment((total_block), accum_dtype)
-            bmm_weight = T.alloc_fragment((total_block), accum_dtype)
+            mul_12 = T.alloc_fragment((total_block), accum_dtype)
+            weight_local_ptx = T.alloc_fragment((block_size), accum_dtype)
+            add_workspace_ptx = T.alloc_fragment((total_block), accum_dtype)
 
             mul_3_sum = T.alloc_fragment((1), accum_dtype)
-            div_3_sum = T.alloc_fragment((1), accum_dtype)
             tile_sum_1 = T.alloc_fragment((total_block, block_size), accum_dtype)
             tile_sum_2 = T.alloc_fragment((total_block, block_size), accum_dtype)
 
-            T.copy(max_output[token, :], idx_local)
-            T.copy(div_output[token, :], divisor_local)
-            T.copy(exp_output[token, :], exp_output_local_ptx)
             T.copy(rsqrt_output[token, :], rsqrt_output_local_ptx)
             T.copy(softmax_output[token, :], softmax_output_local_ptx)
 
             T.clear(mul_3_sum)
             T.clear(tile_sum_1)
             T.clear(tile_sum_2)
-
-            inv_1 = T.float32(1.0) / divisor_local[0]  # ty: ignore
-            inv_2 = T.float32(1.0) / hidden_size  # ty: ignore
 
             for block in T.Pipelined(
                 T.ceildiv(hidden_size, block_size),
@@ -131,7 +116,9 @@ def block_residual_bwd_kernel(
                 T.copy(prefix_sum[token, ptx_start:ptx_end], hidden_share_ptx[num_blocks:total_block, :])
 
                 for j in T.Parallel(block_size):
-                    weight_local_ptx[j] = norm_share_ptx[j] * proj_share_ptx[j]
+                    weight_local_ptx[j] = T.cast(norm_share_ptx[j], accum_dtype) * T.cast(
+                        proj_share_ptx[j], accum_dtype
+                    )
 
                 for i, j in T.Parallel(total_block, block_size):
                     grad_fp32 = T.cast(grad_share_ptx[j], accum_dtype)
@@ -140,28 +127,21 @@ def block_residual_bwd_kernel(
                     tile_sum_2[i, j] += hidden_fp32 * weight_local_ptx[j]
 
             T.reduce_sum(tile_sum_1, bmm_2, batch=total_block)
-            T.reduce_sum(tile_sum_2, bmm_weight, batch=total_block)
+            T.reduce_sum(tile_sum_2, sum_4, batch=total_block)
 
             for i in T.unroll(total_block):
-                div_3[i] = bmm_2[i] * inv_1
+                bmm_2[i] = bmm_2[i] * softmax_output_local_ptx[i]
+
+            T.reduce_sum(bmm_2, mul_3_sum)
 
             for i in T.unroll(total_block):
-                mul_3_sum[0] += -div_3[i] * softmax_output_local_ptx[i]
+                bmm_2[i] = bmm_2[i] - (mul_3_sum[0] * softmax_output_local_ptx[i])
+                add_workspace_ptx[i] = bmm_2[i] * rsqrt_output_local_ptx[i]
 
             for i in T.unroll(total_block):
-                div_3[i] = (div_3[i] + mul_3_sum[0]) * exp_output_local_ptx[i]
+                pow2 = rsqrt_output_local_ptx[i] * rsqrt_output_local_ptx[i] * rsqrt_output_local_ptx[i]
+                mul_12[i] = bmm_2[i] * sum_4[i] * -0.5 * pow2 * inv
 
-            T.reduce_sum(div_3, div_3_sum, dim=-1)
-
-            for i in T.Parallel(total_block):
-                div_3[i] = div_3[i] - T.if_then_else(i == idx_local[0], div_3_sum[0], T.float32(0.0))  # ty:ignore
-                add_workspace_local_ptx[i] = div_3[i] * rsqrt_output_local_ptx[i]
-
-            for i in T.unroll(total_block):
-                pow_2 = rsqrt_output_local_ptx[i] * rsqrt_output_local_ptx[i] * rsqrt_output_local_ptx[i]
-                mul_12[i] = (div_3[i] * bmm_weight[i] * -0.5) * pow_2 * inv_2
-
-            # ======= stage 2 =======
             for block in T.Pipelined(
                 T.ceildiv(hidden_size, block_size),
                 num_stages=num_stages,
@@ -176,24 +156,26 @@ def block_residual_bwd_kernel(
                 T.copy(prefix_sum[token, ptx_start:ptx_end], hidden_share_ptx[num_blocks:total_block, :])
 
                 for j in T.Parallel(block_size):
-                    weight_local_ptx[j] = norm_share_ptx[j] * proj_share_ptx[j]
+                    weight_local_ptx[j] = T.cast(norm_share_ptx[j], accum_dtype) * T.cast(
+                        proj_share_ptx[j], accum_dtype
+                    )
 
                 for j in T.Parallel(block_size):
-                    wg = T.alloc_local((1), accum_dtype)
-                    wg[0] = 0
+                    add_workspace_local_ptx = T.alloc_local((1), accum_dtype)
+                    add_workspace_local_ptx[0] = 0
+
                     for i in T.unroll(total_block):
                         grad_fp32 = T.cast(grad_share_ptx[j], accum_dtype)
                         hidden_fp32 = T.cast(hidden_share_ptx[i, j], accum_dtype)
 
-                        bmm_1 = grad_fp32 * softmax_output_local_ptx[i]
-                        mul_6 = div_3[i] * weight_local_ptx[j] * rsqrt_output_local_ptx[i]
-
                         doutput[token, i, ptx_start + j] = T.cast(
-                            mul_6 + bmm_1 + mul_12[i] * (hidden_fp32 * 2.0), weight_dtype
+                            grad_fp32 * softmax_output_local_ptx[i]
+                            + bmm_2[i] * weight_local_ptx[j] * rsqrt_output_local_ptx[i]
+                            + mul_12[i] * (hidden_fp32 * 2.0),
+                            dtype,
                         )
-
-                        wg[0] += add_workspace_local_ptx[i] * hidden_fp32
-                    T.atomic_add(add_workspace[ptx_start + j], wg[0])
+                        add_workspace_local_ptx[0] += add_workspace_ptx[i] * hidden_fp32
+                    T.atomic_add(add_workspace[ptx_start + j], add_workspace_local_ptx[0])
 
         with T.Kernel(T.ceildiv(hidden_size, block_size_2), threads=threads_2) as hidden_block:
             ptx_start = hidden_block * block_size_2
@@ -231,9 +213,6 @@ def block_residual_bwd(
     norm_weight,
     # fwd cache values
     rsqrt_output,
-    max_output,
-    exp_output,
-    div_output,
     softmax_output,
 ):
     device = block_residual.device
@@ -254,17 +233,14 @@ def block_residual_bwd(
         block_residual.shape[2], 
         dtype, weight_dtype
     )
-        
+
     kernel(
         grad,
         prefix_sum,
         block_residual,
-        norm_weight,
         proj_weight,
+        norm_weight,
         rsqrt_output,
-        max_output,
-        exp_output,
-        div_output,
         softmax_output,
         doutput,
         dproj_weight,

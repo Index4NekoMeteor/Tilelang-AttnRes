@@ -14,7 +14,7 @@ class AttnResFunction(Function):
         norm_weight,
         eps: float = 1e-6,
     ):
-        output, rsqrt_output, max_output, exp_output, div_output, softmax_output = block_residual_fwd(
+        output, rsqrt_output, softmax_output = block_residual_fwd(
             prefix_sum, block_residual, proj_weight, norm_weight, eps=eps
         )
         ctx.save_for_backward(
@@ -23,9 +23,6 @@ class AttnResFunction(Function):
             proj_weight,
             norm_weight,
             rsqrt_output,
-            max_output,
-            exp_output,
-            div_output,
             softmax_output,
         )
         return output
@@ -38,9 +35,6 @@ class AttnResFunction(Function):
             proj_weight,
             norm_weight,
             rsqrt_output,
-            max_output,
-            exp_output,
-            div_output,
             softmax_output,
         ) = ctx.saved_tensors
 
@@ -51,9 +45,6 @@ class AttnResFunction(Function):
             proj_weight,
             norm_weight,
             rsqrt_output,
-            max_output,
-            exp_output,
-            div_output,
             softmax_output,
         )
         return dprefix_sum, dblock_residual, dproj_weight, dnorm_weight, None
@@ -73,11 +64,11 @@ class AttnRes(nn.Module):
     def __init__(self, hidden_size, eps=1e-6):
         super().__init__()
         self.eps = eps
-        self.proj_weight = nn.Linear(hidden_size, 1, bias=False)
-        self.norm_weight = nn.RMSNorm(hidden_size, eps)
+        self.norm = nn.RMSNorm(hidden_size, eps)
+        self.proj = nn.Linear(hidden_size, 1, bias=False)
 
     def forward(self, prefix_sum, block_residual):
-        return AttnResFunction.apply(prefix_sum, block_residual, self.proj_weight, self.norm_weight, self.eps)
+        return AttnResFunction.apply(prefix_sum, block_residual, self.proj.weight.view(-1), self.norm.weight.view(-1), self.eps)
 
 
 __all__ = [
